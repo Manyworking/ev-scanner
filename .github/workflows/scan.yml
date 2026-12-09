@@ -3,8 +3,6 @@ name: EV Scanner
 on:
   workflow_dispatch:
   schedule:
-    # 每日 00:00 UTC = 08:00 HK，掃描今日賽事
-    # 每日 12:00 UTC = 20:00 HK，掃描今晚/明日賽事
     - cron: "0 0,12 * * *"
 
 jobs:
