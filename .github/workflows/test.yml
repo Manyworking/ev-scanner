@@ -1,0 +1,4 @@
+- name: Test API Key
+  env:
+    API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
+  run: python test_api.py
