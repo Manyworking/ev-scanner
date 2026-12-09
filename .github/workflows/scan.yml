@@ -24,7 +24,11 @@ jobs:
           python-version: '3.10'
 
       - name: Install dependencies
-        run: pip install requests
+        run: |
+          pip install requests pytz
+          # 如果你有 requirements.txt，保留下面呢行
+          # pip install -r requirements.txt
+
 
       - name: Run EV Scanner
         run: python scanner.py
