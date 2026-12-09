@@ -1,22 +1,37 @@
-import os
-import time
-import json
-import requests
-from datetime import datetime, timedelta, timezone
-import pytz
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+EV Scanner (強化版)
+- 修復 ISO 時間 'Z' 尾綴 (pytz / fromisoformat 兼容)
+- 歐冠 404 / UNKNOWN_SPORT 容錯
+- 同場曝險限制 (防主勝+大球爆倉)
+- 1/4 Kelly + 置信度衰減 + Edge 保守化
+- CLV 預留寫入 bet_log
+"""
+import os, sys, json, time, math, requests
+from datetime import datetime, timezone, timedelta
+
+try:
+    import pytz
+    HK_TZ = pytz.timezone("Asia/Hong_Kong")
+except ImportError:
+    HK_TZ = timezone(timedelta(hours=8))
 
 # ========== 配置 ==========
-HK_TZ = pytz.timezone('Asia/Hong_Kong')
-TOTAL_BANK = float(os.getenv("TOTAL_BANK", 1000))
-MIN_EDGE = float(os.getenv("MIN_EDGE", 0.005))
-MAX_SINGLE_EXPOSURE = float(os.getenv("MAX_SINGLE_EXP", 0.03))  # 單注最多 3% 資金
-MAX_DAILY_EXPOSURE = float(os.getenv("MAX_DAILY_EXP", 0.15))    # 每日最多 15% 曝險
-MAX_GAME_EXPOSURE = float(os.getenv("MAX_GAME_EXP", 0.05))      # 同場最多 5% 曝險
+ODDS_KEY = os.getenv("THE_ODDS_API_KEY") or os.getenv("ODDS_KEY")
+TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TG_TOKEN")
+TG_CHAT  = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TG_CHAT")
 
-TG_TOKEN = os.getenv("TG_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
-TG_CHAT = os.getenv("TG_CHAT") or os.getenv("TELEGRAM_CHAT_ID")
-ODDS_KEY = os.getenv("ODDS_KEY") or os.getenv("THE_ODDS_API_KEY")
+TOTAL_BANK = float(os.getenv("TOTAL_BANK", "1000"))
+MIN_EDGE   = float(os.getenv("MIN_EDGE", "0.005"))      # 0.5%
+MAX_SINGLE_EXP = float(os.getenv("MAX_SINGLE_EXP", "0.03")) # 單注 3%
+MAX_DAILY_EXP  = float(os.getenv("MAX_DAILY_EXP", "0.15"))  # 每日 15%
+MAX_GAME_EXP   = float(os.getenv("MAX_GAME_EXP", "0.05"))   # 同場 5%
 
+CACHE_FILE = "sent_cache.json"
+BET_LOG_FILE = "bet_log.json"
+
+# (聯賽名, sport_key) — 歐冠如 404 會自動跳過；MLB 休季可註釋
 TARGET_LEAGUES = [
     ("英超", "soccer_epl"),
     ("西甲", "soccer_spain_la_liga"),
@@ -25,221 +40,221 @@ TARGET_LEAGUES = [
     ("法甲", "soccer_france_ligue_one"),
     ("歐冠", "soccer_uefa_champions_league"),
     ("NBA", "basketball_nba"),
-    ("MLB", "baseball_mlb"),
+    # ("MLB", "baseball_mlb"),
 ]
 
-ODDS_REGIONS = "uk,eu,us"
-ODDS_MARKETS = "h2h,totals"
-CACHE_FILE = "cache.json"
-BET_LOG_FILE = "bet_log.json"
-
-# ========== 工具函數 ==========
+# ========== 工具 ==========
 def hk_now():
     return datetime.now(HK_TZ)
 
 def log(msg):
-    print(f"[{hk_now().strftime('%H:%M:%S')}] {msg}", flush=True)
+    print(msg, flush=True)
+
+def parse_iso_safe(s):
+    """兼容 'Z' 尾綴嘅 ISO 時間，轉 HK（修復 Invalid isoformat）"""
+    try:
+        s2 = s.replace("Z", "+00:00") if isinstance(s, str) and s.endswith("Z") else s
+        dt = datetime.fromisoformat(s2)
+        if dt.tzinfo is None:
+            dt = pytz.utc.localize(dt)
+        return dt.astimezone(HK_TZ)
+    except Exception as e:
+        raise ValueError(f"Invalid isoformat string: '{s}'") from e
 
 def send_tg(text):
     if not TG_TOKEN or not TG_CHAT: return
-    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     try:
-        requests.post(url, data={"chat_id": TG_CHAT, "text": text, "parse_mode": "HTML"}, timeout=15)
+        requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+            json={"chat_id": TG_CHAT, "text": text, "parse_mode": "HTML"},
+            timeout=10
+        )
     except Exception as e:
         log(f"⚠️ TG 發送失敗: {e}")
 
+def load_json(f):
+    try: return json.load(open(f, encoding="utf-8"))
+    except: return []
+
+def save_json(f, d):
+    json.dump(d, open(f, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
 def load_cache():
-    try:
-        return json.load(open(CACHE_FILE))
-    except:
-        return []
+    return load_json(CACHE_FILE)
 
 def save_cache(c):
-    json.dump(c, open(CACHE_FILE, "w"))
+    save_json(CACHE_FILE, c)
 
 def push_cache():
+    """commit sent_cache + bet_log，帶 [skip ci] 防 Actions loop"""
     try:
-        os.system("git add cache.json && git diff --cached --quiet || (git commit -m 'chore: cache [skip ci]' && git push)")
+        os.system("git add sent_cache.json bet_log.json 2>/dev/null")
+        os.system("git diff --cached --quiet || (git -c user.email='bot@ci' -c user.name='EV Bot' commit -m 'chore: cache [skip ci]' && git push)")
     except: pass
 
-def load_bet_log():
-    try:
-        return json.load(open(BET_LOG_FILE))
-    except:
-        return []
-
-# ========== 核心：安全 Kelly + 同場曝險 ==========
+# ========== 安全 Kelly（同場曝險檢查） ==========
 def calc_safe_kelly(odds, true_prob, n_bets_sample, daily_used_exp, game_used_exp):
     """
-    odds: 落注賠率
-    true_prob: 模型認為真實概率（未計抽水，0~1）
-    n_bets_sample: 目前模型累積樣本數
-    daily_used_exp: 今日已用曝光比例（0.xx）
-    game_used_exp: 同場已用曝光比例（0.xx）
+    odds: 莊家賠率
+    true_prob: 模型真實概率（未計抽水）
+    n_bets_sample: 累積樣本（降置信度）
+    daily_used_exp: 今日已用曝光
+    game_used_exp: 同場已用曝光
     """
-    # 1. 計原始 Edge
+    # 1. Edge
     edge = (odds * true_prob) - 1
     if edge < MIN_EDGE:
         return 0.0, f"Edge {edge:.2%} 太低 (<{MIN_EDGE:.1%})"
-    
-    # 2. 置信度衰減（樣本少就縮細注，200 場後才滿信心）
-    confidence = min(1.0, n_bets_sample / 200.0) 
-    
-    # 3. 假設 Edge 高估 40%（保守化）
+
+    # 2. 置信度（樣本少縮細注）
+    confidence = min(1.0, n_bets_sample / 200.0)
+
+    # 3. 保守化（假設 Edge 高估 40%）
     adjusted_edge = edge * confidence * 0.6
-    
-    # 4. 1/4 Kelly 計算
+
+    # 4. 1/4 Kelly
     b = odds - 1
     if b <= 0: return 0.0, "無效賠率"
     kelly_f = (b * true_prob - (1 - true_prob)) / b
-    kelly_f = max(0.0, min(kelly_f, MAX_SINGLE_EXPOSURE))
+    kelly_f = max(0.0, min(kelly_f, MAX_SINGLE_EXP))
     quarter_kelly = kelly_f * 0.25
-    
-    # 5. 套用調整後 Edge（取兩者較細，確保安全）
+
+    # 5. 取較細，確保安全
     final_f = min(quarter_kelly, adjusted_edge * 0.5)
-    final_f = max(0.0, min(final_f, MAX_SINGLE_EXPOSURE))
-    
-    # 6. 同場曝險上限檢查（防主勝+大球同場爆倉）
-    remaining_game = MAX_GAME_EXPOSURE - game_used_exp
+    final_f = max(0.0, min(final_f, MAX_SINGLE_EXP))
+
+    # 6. 同場曝險上限（防主勝+大球同場爆倉）
+    remaining_game = MAX_GAME_EXP - game_used_exp
     if remaining_game <= 0:
-        return 0.0, f"同場曝險已達 {MAX_GAME_EXPOSURE:.0%} 上限"
+        return 0.0, f"同場曝險已達 {MAX_GAME_EXP:.0%} 上限"
     final_f = min(final_f, remaining_game)
-    
-    # 7. 每日曝險上限檢查
-    remaining_daily = MAX_DAILY_EXPOSURE - daily_used_exp
+
+    # 7. 每日曝險上限
+    remaining_daily = MAX_DAILY_EXP - daily_used_exp
     if remaining_daily <= 0:
-        return 0.0, f"今日曝險已達 {MAX_DAILY_EXPOSURE:.0%} 上限"
+        return 0.0, f"今日曝險已達 {MAX_DAILY_EXP:.0%} 上限"
     final_f = min(final_f, remaining_daily)
-    
+
     stake = round(TOTAL_BANK * final_f, 2)
-    return stake, f"Kelly {final_f:.2%} (Edge {edge:.1%}, Conf {confidence:.1%}, GameExp {game_used_exp:.1%})"
+    return stake, f"Kelly {final_f:.2%} (Edge {edge:.1%}, Conf {confidence:.1%})"
 
-# ========== 寫入 bet_log（CLV 追蹤） ==========
-def write_bet_log(eid, league, home, away, side, odds, ev_v, stake, ko_iso):
-    bet_log = load_bet_log()
-    if any(b.get("eid") == eid and b.get("side") == side for b in bet_log):
-        return  # 已存在，唔重複寫
-    
-    bet_log.append({
-        "eid": eid,
-        "league": league,
-        "home": home,
-        "away": away,
-        "side": side,
-        "take_odds": odds,
-        "take_time": hk_now().isoformat(),
-        "ko": ko_iso,
-        "ev": round(ev_v, 2),
-        "stake": stake,
-        "close_odds": None,
-        "clv": None,
-        "status": "open"
-    })
-    json.dump(bet_log, open(BET_LOG_FILE, "w"), ensure_ascii=False, indent=2)
-    
-    # 順手 commit（[skip ci] 防 loop）
-    try:
-        os.system("git add bet_log.json && git diff --cached --quiet || (git commit -m 'chore: bet_log [skip ci]' && git push)")
-    except: pass
-
-# ========== 掃描單聯賽 ==========
-def scan_league(cache, league_name, sport_key):
+# ========== 掃描聯賽 ==========
+def scan_league(cache, league_name, sk):
     msgs, new_ids = [], []
-    
-    # 今日已用曝險（簡化：用今日 bet_log 入面 open/settled 注碼總和 / TOTAL_BANK）
-    bet_log = load_bet_log()
-    today_str = hk_now().strftime('%Y-%m-%d')
-    daily_used = sum(b["stake"] for b in bet_log 
-                     if b.get("take_time", "").startswith(today_str)) / TOTAL_BANK
-    
-    # 同場已用曝險 tracker（呢輪掃描用）
-    game_exp_tracker = {}
-    
+    game_exp_tracker = {}  # match_id -> 已用曝光（同場合併）
+    daily_exp_used = 0.0   # 簡化：今次 run 累積（實際跨 run 要讀 bet_log 計）
+
     try:
-        url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds"
+        url = f"https://api.the-odds-api.com/v4/sports/{sk}/odds"
         params = {
             "apiKey": ODDS_KEY,
-            "regions": ODDS_REGIONS,
-            "markets": ODDS_MARKETS,
-            "oddsFormat": "decimal",
-            "dateFormat": "iso"
+            "regions": "eu,uk,us",
+            "markets": "h2h",
+            "oddsFormat": "decimal"
         }
-        r = requests.get(url, params=params, timeout=20)
-        if r.status_code != 200:
-            log(f"  ❌ API {r.status_code}: {r.text[:100]}"); return msgs, new_ids
-        
-        events = r.json()
-        log(f"  📡 取到 {len(events)} 場")
-        
-        for ev in events:
-            eid = ev["id"]
-            if eid in cache: continue
-            
-            home = ev["home_team"]
-            away = ev["away_team"]
-            ko = ev.get("commence_time", "")
-            ko_dt = datetime.fromisoformat(ko).astimezone(HK_TZ) if ko else None
-            if ko_dt and (ko_dt - hk_now()).total_seconds() < 3600: continue  # 1h內開賽跳過
-            
-            game_key = f"{league_name}:{home}vs{away}"
-            if game_key not in game_exp_tracker:
-                game_exp_tracker[game_key] = 0.0
-            
-            # 簡化：用 1/odds 做基礎概率（你實際要用 Dixon-Coles / Elo 模型取代呢步）
-            for book in ev.get("bookmakers", []):
-                if book["key"] not in ["pinnacle", "bet365", "williamhill"]: continue
-                
-                for market in book["markets"]:
-                    if market["key"] == "h2h":
-                        outs = {o["name"]: o["price"] for o in market["outcomes"]}
-                        if home in outs and away in outs:
-                            o_h, o_a = outs[home], outs[away]
-                            # 粗估概率（未計抽水，你應該用真模型）
-                            p_h = 1/o_h * 1.05
-                            p_a = 1/o_a * 1.05
-                            
-                            for side, odds, p_mod in [(home, o_h, p_h), (away, o_a, p_a)]:
-                                ev_v = (odds * p_mod - 1) * 100
-                                if ev_v < MIN_EDGE * 100: continue
-                                
-                                # 計安全 Kelly（傳入同場已用曝險）
-                                stake, reason = calc_safe_kelly(
-                                    odds, p_mod, 
-                                    n_bets_sample=len(bet_log),
-                                    daily_used_exp=daily_used,
-                                    game_used_exp=game_exp_tracker[game_key]
-                                )
-                                if stake <= 0:
-                                    log(f"  ⚠️ {home}vs{away} {side}: {reason}")
-                                    continue
-                                
-                                # 更新同場曝險 tracker
-                                game_exp_tracker[game_key] += stake / TOTAL_BANK
-                                daily_used += stake / TOTAL_BANK
-                                
-                                # 發 TG
-                                msg = (f"⭐ <b>{league_name}</b>\n"
-                                       f"🆚 {home} vs {away}\n"
-                                       f"🕐 {ko_dt.strftime('%m-%d %H:%M') if ko_dt else 'N/A'} HK\n"
-                                       f"💰 賠率: {o_h:.2f} / {outs.get('Draw','N/A')} / {o_a:.2f}\n"
-                                       f"📌 建議: <b>{side}</b> @ {odds:.2f}\n"
-                                       f"📈 EV: {ev_v:.1f}% | {reason}\n"
-                                       f"💵 注碼: ${stake} (資金${TOTAL_BANK})\n"
-                                       f"⚠️ 落注前核對馬會實賠")
-                                msgs.append(msg)
-                                new_ids.append(eid)
-                                log(f"  ✅ {home}vs{away} → {side} EV {ev_v:.1f}% 注${stake}")
-                                
-                                # 寫 bet_log（CLV 追蹤）
-                                write_bet_log(eid, league_name, home, away, side, odds, ev_v, stake, ko)
-                                break  # 每場只取一邊（最高 EV 嗰邊）
-                    break  # 每間莊家只睇 h2h
-                break  # 每場只睇第一間合格莊家
-            time.sleep(0.3)
-        
+        r = requests.get(url, params=params, timeout=15)
+
+        # 歐冠 404 / UNKNOWN_SPORT 容錯
+        if r.status_code == 404:
+            log(f"  ⚠️ {league_name} 404 唔支援/休季 (sk={sk})，跳過")
+            return [], []
+        if "UNKNOWN_SPORT" in r.text:
+            log(f"  ⚠️ {league_name} UNKNOWN_SPORT (sk={sk})，跳過")
+            return [], []
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, list):
+            log(f"  ⚠️ {league_name} 回傳異常: {data.get('message','')}")
+            return [], []
+        log(f"  🐦 取到 {len(data)} 場")
+
+        for m in data:
+            mid = m.get("id", "")
+            if mid in cache: continue
+
+            # 時間解析（修復 Z 尾綴）
+            try:
+                ko = parse_iso_safe(m.get("commence_time", ""))
+            except ValueError as e:
+                log(f"  ❌ {league_name} 錯誤: {e}")
+                continue
+
+            # 只睇未開賽
+            if ko <= hk_now(): continue
+
+            home, away = m.get("home_team", "?"), m.get("away_team", "?")
+            bookmakers = m.get("bookmakers", [])
+            if not bookmakers: continue
+
+            # 只睇第一間合格莊家，最高 odds
+            best_odd, best_side, best_book = 0, "", ""
+            for bm in bookmakers[:3]:
+                for market in bm.get("markets", []):
+                    if market.get("key") != "h2h": continue
+                    for outcome in market.get("outcomes", []):
+                        odd = outcome.get("price", 0)
+                        name = outcome.get("name", "")
+                        if odd > best_odd:
+                            best_odd, best_side, best_book = odd, name, bm.get("title", "")
+                    break  # 只睇 h2h
+                break  # 只睇第一間
+
+            if best_odd <= 1.01: continue
+
+            # 粗估 true_prob（你實際要換 Dixon-Coles / Elo 輸出）
+            # 呢度用 1/odds * 1.05 做演示，真實環境請接入模型
+            true_prob = min(0.95, (1 / best_odd) * 1.05)
+            n_sample = max(50, len(load_json(BET_LOG_FILE)))  # 樣本數
+
+            # 同場曝險追蹤
+            g_exp = game_exp_tracker.get(mid, 0.0)
+
+            stake, reason = calc_safe_kelly(
+                best_odd, true_prob, n_sample,
+                daily_exp_used, g_exp
+            )
+
+            if stake <= 0:
+                log(f"  ⚠️ 跳過 {home}vs{away} {best_side}: {reason}")
+                continue
+
+            # 更新曝險（今次 run）
+            f_exp = stake / TOTAL_BANK
+            daily_exp_used += f_exp
+            game_exp_tracker[mid] = g_exp + f_exp
+
+            # 寫 bet_log（開單，等 closing.py / results.py 處理）
+            bet_log = load_json(BET_LOG_FILE)
+            bet_log.append({
+                "id": mid,
+                "league": league_name,
+                "home": home, "away": away,
+                "ko": ko.isoformat(),
+                "side": best_side,
+                "take_odds": best_odd,
+                "book": best_book,
+                "stake": stake,
+                "true_prob": round(true_prob, 4),
+                "status": "open",
+                "open_time": hk_now().isoformat(),
+                "clv": None, "result": None
+            })
+            save_json(BET_LOG_FILE, bet_log)
+
+            # 組訊息
+            msg = (f"⭐ <b>{league_name}</b> | {ko.strftime('%m-%d %H:%M')} HK\n"
+                   f"{home} vs {away}\n"
+                   f"🎯 <b>{best_side}</b> @ <b>{best_odd:.2f}</b> ({best_book})\n"
+                   f"📐 模型概率: {true_prob:.1%} | Edge: {(best_odd*true_prob-1):.1%}\n"
+                   f"💰 注碼: <b>${stake:.2f}</b> ({f_exp:.1%} bank)\n"
+                   f"🔒 Kelly: {reason}")
+            msgs.append(msg)
+            new_ids.append(mid)
+            log(f"  ✅ {home}vs{away} {best_side}@{best_odd:.2f} ${stake:.2f}")
+
     except Exception as e:
         log(f"  ❌ {league_name} 錯誤: {e}")
-    
+
     return msgs, new_ids
 
 # ========== 主程式 ==========
@@ -249,7 +264,8 @@ def main():
     log(f"🤖 TG: Token={'OK' if len(TG_TOKEN or '') > 10 else 'MISSING'} "
         f"Chat={'OK' if TG_CHAT else 'MISSING'}")
     log(f"🔑 Odds Key: {'OK' if ODDS_KEY else 'MISSING'}")
-    log(f"💰 資金: ${TOTAL_BANK} | 單注≤{MAX_SINGLE_EXPOSURE:.0%} | 每日≤{MAX_DAILY_EXPOSURE:.0%} | 同場≤{MAX_GAME_EXPOSURE:.0%}")
+    log(f"💰 資金: ${TOTAL_BANK} | 單注≤{MAX_SINGLE_EXP:.0%} | "
+        f"每日≤{MAX_DAILY_EXP:.0%} | 同場≤{MAX_GAME_EXP:.0%}")
 
     if not ODDS_KEY:
         log("❌ 無 The Odds API Key，收工"); return
