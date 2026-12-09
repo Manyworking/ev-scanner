@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Pipeline v4: 支援 football-data.co.uk 原始檔名 (E0.csv, SP1.csv 等)
-邏輯：
-  - 原始 CSV 存在 → 讀取 + 轉欄位 → 訓練 DC
-  - 唔存在 → call /scores?daysFrom=3（API 上限）
-  - ≥20 場先訓練 DC
+Pipeline v4.1: 修復 tz-naive vs tz-aware 比較錯誤
 """
 import os, sys, time, subprocess
 import requests, pandas as pd
@@ -15,28 +11,21 @@ HK_TZ = timezone(timedelta(hours=8))
 ODDS_KEY = os.getenv("THE_ODDS_API_KEY") or os.getenv("ODDS_KEY")
 BASE = "https://api.the-odds-api.com/v4"
 
-# ===== 聯賽映射：key → (sport_key, football-data.co.uk 檔名) =====
 LEAGUES = {
     "epl":        ("soccer_epl",              "E0.csv"),
     "laliga":     ("soccer_spain_la_liga",    "SP1.csv"),
     "bundesliga": ("soccer_germany_bundesliga","D1.csv"),
     "seriea":     ("soccer_italy_serie_a",    "I1.csv"),
     "ligue1":     ("soccer_france_ligue_one", "F1.csv"),
-    "champs":     ("soccer_uefa_champs_league", None),  # 冇單檔，用 history_champs.csv
+    "champs":     ("soccer_uefa_champs_league", None),
 }
 
-MAX_DAYS = 3  # API 硬限制
+MAX_DAYS = 3
 
 def log(m): print(m, flush=True)
 
 # ========== football-data.co.uk 欄位轉換 ==========
 def convert_fd_csv(df):
-    """
-    football-data.co.uk 欄位 → 我哋格式
-    原欄: Date, HomeTeam, AwayTeam, FTHG, FTAG
-    目標: date, home_team, away_team, home_goals, away_goals
-    """
-    # 試吓常見欄位名（fd 有時用 Home / Away 代替 HomeTeam / AwayTeam）
     col_map = {}
     for c in df.columns:
         cl = c.lower().strip()
@@ -52,8 +41,6 @@ def convert_fd_csv(df):
             col_map[c] = "away_goals"
 
     df2 = df.rename(columns=col_map)
-
-    # 確保必要欄位存在
     needed = ["date", "home_team", "away_team", "home_goals", "away_goals"]
     missing = [c for c in needed if c not in df2.columns]
     if missing:
@@ -65,7 +52,6 @@ def convert_fd_csv(df):
     df2["home_goals"] = pd.to_numeric(df2["home_goals"], errors="coerce").astype("Int64")
     df2["away_goals"] = pd.to_numeric(df2["away_goals"], errors="coerce").astype("Int64")
     df2 = df2.dropna(subset=["home_goals", "away_goals"])
-
     return df2
 
 # ========== API 拉取 ==========
@@ -107,12 +93,6 @@ def fetch_scores(sport_key):
 
 # ========== 載入數據 ==========
 def load_data(league_key, sport_key, fd_file):
-    """
-    優先讀 football-data.co.uk CSV（原始檔名）
-    冇就試 history_{league}.csv
-    再冇就 call API
-    """
-    # 1. football-data.co.uk 原始檔
     if fd_file and os.path.exists(fd_file):
         try:
             df = pd.read_csv(fd_file, encoding="cp1252")
@@ -122,14 +102,12 @@ def load_data(league_key, sport_key, fd_file):
         except Exception as e:
             log(f"  ⚠️ {fd_file} 讀取失敗: {e}")
 
-    # 2. history fallback
     hist_path = f"history_{league_key}.csv"
     if os.path.exists(hist_path):
         df = pd.read_csv(hist_path, parse_dates=["date"])
         log(f"  📂 讀 {hist_path} ({len(df)} 場)")
         return df
 
-    # 3. API
     log(f"  📡 拉 {sport_key} 過去 {MAX_DAYS} 日...")
     df = fetch_scores(sport_key)
     if df is not None and len(df) > 0:
@@ -147,8 +125,12 @@ def train_dc(league_key, df):
         log(f"  ⚠️ 唔夠 20 場（{len(df) if df is not None else 0} 場），跳過")
         return False
 
-    # 只取最近 18 個月
-    cutoff = datetime.now(HK_TZ) - timedelta(days=540)
+    # 確保 date 係 tz-naive
+    if df["date"].dt.tz is not None:
+        df["date"] = df["date"].dt.tz_convert(None)
+
+    # 只取最近 18 個月（用 tz-naive cutoff）
+    cutoff = datetime.now() - timedelta(days=540)
     df = df[df["date"] >= cutoff]
     if len(df) < 20:
         log(f"  ⚠️ 過濾後只剩 {len(df)} 場，跳過")
@@ -181,12 +163,11 @@ def run_scanner():
 # ========== 主 ==========
 def main():
     log("=" * 46)
-    log(f"🚀 Pipeline v4 | {datetime.now(HK_TZ).strftime('%Y-%m-%d %H:%M')} HK")
+    log(f"🚀 Pipeline v4.1 | {datetime.now(HK_TZ).strftime('%Y-%m-%d %H:%M')} HK")
 
     if not ODDS_KEY:
         log("❌ 無 ODDS_KEY"); return
 
-    # 載入 + 訓練
     data_map = {}
     log("\n📊 載入數據...")
     for key, (sk, fd_file) in LEAGUES.items():
@@ -200,10 +181,8 @@ def main():
         train_dc(key, data_map.get(key))
         time.sleep(0.5)
 
-    # 掃描
     run_scanner()
 
-    # Push
     os.system("git add *.csv dc_*.json 2>/dev/null")
     os.system('git diff --cached --quiet || '
               '(git -c user.email="bot@ci" -c user.name="EV Bot" '
