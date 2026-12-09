@@ -1,34 +1,21 @@
 name: EV Scanner
-
 on:
   schedule:
-    - cron: '0 0,12 * * *' # UTC 0:00/12:00 = HK 08:00/20:00
+    - cron: '*/30 * * * *'  # 每半句鐘（自行調）
   workflow_dispatch:
-
 jobs:
-  scan:
+  run:
     runs-on: ubuntu-latest
-    env:
-      API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
-      THE_ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }} # 修正：補回雙引號，修復 L14 語法錯誤
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.10'
-
+      - uses: actions/setup-python@v4
+        with: { python-version: '3.10' }
       - name: Install dependencies
-        run: |
-          pip install requests pytz
-          # 如果你有 requirements.txt，保留下面呢行
-          # pip install -r requirements.txt
-
-
+        run: pip install requests pytz
       - name: Run EV Scanner
         run: python scanner.py
+        env:
+          THE_ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TOTAL_BANK: "1000"
