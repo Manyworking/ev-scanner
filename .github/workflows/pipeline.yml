@@ -1,0 +1,21 @@
+name: Pipeline (Train + Scan)
+on:
+  schedule:
+    - cron: '5 16 * * *'   # 每日 00:05 HK (16:05 UTC)
+  workflow_dispatch:
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v4
+        with: { python-version: '3.10' }
+      - name: Install dependencies
+        run: pip install requests pandas numpy scipy pytz
+      - name: Run Pipeline
+        run: python pipeline.py
+        env:
+          THE_ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TOTAL_BANK: "1000"
