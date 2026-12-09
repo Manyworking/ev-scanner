@@ -119,7 +119,7 @@ class DixonColesModel:
             self._dc_log_likelihood,
             init_params,
             args=(df['home_goals'].values, df['away_goals'].values, idx_home, idx_away),
-            method='L-BFGS-B',
+            method='SLSQP',
             bounds=bounds,
             constraints=constraints,
             options={'maxiter': max_iter}
