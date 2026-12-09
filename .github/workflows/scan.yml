@@ -1,36 +1,30 @@
-name: Daily Scan
+name: EV Scanner
 
 on:
-  schedule:
-    - cron: '0 16 * * *'
   workflow_dispatch:
+  schedule:
+    # 每日 00:00 UTC = 08:00 HK，掃描今日賽事
+    # 每日 12:00 UTC = 20:00 HK，掃描今晚/明日賽事
+    - cron: "0 0,12 * * *"
 
 jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v3
-
-      - name: Cache SQLite DB
-        uses: actions/cache@v3
-        with:
-          path: /tmp/history.db
-          key: ev-history-${{ github.run_id }}
-          restore-keys: |
-            ev-history-
-
+      - uses: actions/checkout@v4
+      
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
-      - name: Install deps
-        run: pip install requests numpy
-
-      - name: Run scanner
+          
+      - name: Install dependencies
+        run: pip install requests
+        
+      - name: Run EV Scanner
         env:
-          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
-          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          THE_ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python scanner.py
