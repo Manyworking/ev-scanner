@@ -1,16 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-一條龍 Pipeline
-用法：python pipeline.py
-
-步驟：
-1. 從 The Odds API /scores 拉各聯賽歷史賽果（過去 180 日）
-2. 儲存 CSV
-3. 訓練 Dixon-Coles 模型 → dc_{league}.json
-4. 跑 scanner.py 掃描今日 EV
-
-GitHub Actions: 每日 00:05 HK 跑一次（訓練 + 掃描）
+一條龍 Pipeline v2
+修復：daysFrom 上限 30 日 → 改為 30 日 + 累積 CSV
 """
 import os, sys, json, time, requests
 import pandas as pd
@@ -29,15 +21,14 @@ LEAGUES = {
     "champs": "soccer_uefa_champs_league",
 }
 
+# API 最多 30 日
+MAX_DAYS = 30
+
 def log(msg):
     print(f"[{datetime.now(HK_TZ).strftime('%H:%M:%S')}] {msg}", flush=True)
 
-# ========== Step 1: 拉歷史賽果 ==========
-def fetch_history(sport_key, days=180):
-    """
-    用 /scores endpoint 拉已完成賽事
-    返回 DataFrame
-    """
+# ========== Step 1: 拉歷史（改為 30 日 + 累積） ==========
+def fetch_history(sport_key, days=MAX_DAYS):
     url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/scores"
     params = {
         "apiKey": ODDS_KEY,
@@ -49,7 +40,7 @@ def fetch_history(sport_key, days=180):
     try:
         r = requests.get(url, params=params, timeout=30)
         if r.status_code != 200:
-            log(f"  ❌ {r.status_code}: {r.text[:100]}")
+            log(f"  ❌ {r.status_code}: {r.text[:150]}")
             return pd.DataFrame()
         
         events = r.json()
@@ -59,14 +50,12 @@ def fetch_history(sport_key, days=180):
             scores = ev.get("scores", [])
             if len(scores) < 2: continue
             
-            # 解析時間
             try:
                 ko_str = ev.get("commence_time", "")
                 if ko_str.endswith("Z"): ko_str = ko_str.replace("Z", "+00:00")
                 ko = datetime.fromisoformat(ko_str)
             except: continue
             
-            # 入球
             try:
                 h_goals = int(scores[0].get("score", 0))
                 a_goals = int(scores[1].get("score", 0))
@@ -88,17 +77,28 @@ def fetch_history(sport_key, days=180):
         log(f"  ❌ 錯誤: {e}")
         return pd.DataFrame()
 
-# ========== Step 2: 儲存 CSV ==========
-def save_csv(df, league_key):
+# ========== Step 2: 累積 CSV（append 唔覆蓋） ==========
+def append_csv(df_new, league_key):
     path = f"history_{league_key}.csv"
-    df.to_csv(path, index=False)
-    log(f"  💾 儲存 {path} ({len(df)} 行)")
+    
+    if os.path.exists(path):
+        df_old = pd.read_csv(path, parse_dates=["date"])
+        # 合併 + 去重（用 date+home+away 做 unique key）
+        df_combined = pd.concat([df_old, df_new], ignore_index=True)
+        df_combined = df_combined.drop_duplicates(
+            subset=["date", "home_team", "away_team"], keep="last"
+        )
+    else:
+        df_combined = df_new
+    
+    df_combined.to_csv(path, index=False)
+    log(f"  💾 {path} 累積至 {len(df_combined)} 場")
 
 # ========== Step 3: 訓練 DC ==========
 def train_dc(league_key):
     csv_path = f"history_{league_key}.csv"
     if not os.path.exists(csv_path):
-        log(f"  ⚠️ {csv_path} 唔存在，跳過訓練")
+        log(f"  ⚠️ {csv_path} 唔存在")
         return False
     
     try:
@@ -106,7 +106,7 @@ def train_dc(league_key):
         df = pd.read_csv(csv_path, parse_dates=["date"])
         
         if len(df) < 20:
-            log(f"  ⚠️ 數據太少 ({len(df)} 場)，跳過")
+            log(f"  ⚠️ 數據太少 ({len(df)} 場)，需要至少 20 場")
             return False
         
         log(f"  🏋️ 訓練中 ({len(df)} 場)...")
@@ -133,18 +133,17 @@ def run_scanner():
 # ========== 主 ==========
 def main():
     log("=" * 46)
-    log(f"🚀 Pipeline 啟動 | {datetime.now(HK_TZ).strftime('%Y-%m-%d %H:%M')} HK")
+    log(f"🚀 Pipeline v2 | {datetime.now(HK_TZ).strftime('%Y-%m-%d %H:%M')} HK")
     
     if not ODDS_KEY:
         log("❌ 無 ODDS_KEY"); return
     
-    # Step 1+2: 拉歷史 + 儲存
-    for key, sk in LEAGUES.items():
-        log(f"\n📊 {key.upper()}")
-        df = fetch_history(sk, days=180)
+    # Step 1+2: 拉 30 日 + 累積到 CSV
+    for key in LEAGUES.keys():
+        df = fetch_history(LEAGUES[key], days=MAX_DAYS)
         if len(df) > 0:
-            save_csv(df, key)
-        time.sleep(2)
+            append_csv(df, key)
+        time.sleep(2)  # API rate limit
     
     # Step 3: 訓練 DC
     log("\n🏋️ 訓練 Dixon-Coles 模型...")
@@ -155,8 +154,8 @@ def main():
     # Step 4: 掃描
     run_scanner()
     
-    # Push 所有生成檔案
-    os.system("git add *.csv dc_*.json history_*.csv 2>/dev/null")
+    # Push
+    os.system("git add *.csv dc_*.json 2>/dev/null")
     os.system("git diff --cached --quiet || "
               "(git -c user.email='bot@ci' -c user.name='EV Bot' "
               "commit -m 'chore: pipeline update [skip ci]' && git push)")
