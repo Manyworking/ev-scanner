@@ -1,0 +1,18 @@
+name: Results & Brier
+on:
+  schedule:
+    - cron: '0 14,22 * * *'  # 每日 22:00 / 06:00 HK（賽後結算）
+  workflow_dispatch:
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+      - uses: actions/setup-python@v4
+        with: { python-version: '3.10' }
+      - run: pip install requests pytz
+      - run: python results.py
+        env:
+          ODDS_KEY: ${{ secrets.THE_ODDS_API_KEY }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
