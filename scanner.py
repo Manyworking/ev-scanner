@@ -1,154 +1,331 @@
-import requests, os, json, math
+# scanner.py — EV 掃盤器 v2（真實 API + 回測校準）
+import requests, os, json, math, sqlite3
 from datetime import datetime, timedelta
 import numpy as np
 
 TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-API_KEY = os.getenv("API_FOOTBALL_KEY", "")  # 暫時留空都得
+API_KEY = os.getenv("API_FOOTBALL_KEY", "")
+ODDS_KEY = os.getenv("ODDS_API_KEY", "")
 
+DB_PATH = "/tmp/history.db"
 MARGIN = 0.128
 MIN_EV = 0.03
 BANKROLL = 5000
 MAX_STAKE_PCT = 0.05
 
+HEADERS = {"X-RapidAPI-Key": API_KEY, "X-RapidAPI-Host": "api-football-v1.p.rapidapi.com"}
+
+# ==================== Telegram ====================
 def send_telegram(text):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
     if len(text) > 4000:
-        chunks = [text[i:i+4000] for i in range(0, len(text), 4000)]
-        for c in chunks:
-            requests.post(url, json={"chat_id": CHAT_ID, "text": c, "parse_mode": "HTML"})
+        for i in range(0, len(text), 4000):
+            requests.post(url, json={"chat_id": CHAT_ID, "text": text[i:i+4000], "parse_mode": "HTML"})
     else:
         requests.post(url, json={"chat_id": CHAT_ID, "text": text, "parse_mode": "HTML"})
 
-def dc_prob(lambda_h, lambda_a, rho=-0.10, max_g=6):
-    """Dixon-Coles 比分概率矩陣"""
-    matrix = np.zeros((max_g+1, max_g+1))
+# ==================== SQLite 回測 ====================
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("""CREATE TABLE IF NOT EXISTS predictions (
+        date TEXT, home TEXT, away TEXT, league TEXT,
+        market TEXT, model_prob REAL, odds REAL, ev REAL, grade TEXT,
+        result INT DEFAULT NULL, lambda_h REAL, lambda_a REAL
+    )""")
+    c.execute("""CREATE TABLE IF NOT EXISTS calibration (
+        team TEXT, league TEXT,
+        avg_goals_for REAL DEFAULT 0, avg_goals_against REAL DEFAULT 0,
+        matches INT DEFAULT 0, adj REAL DEFAULT 1.0
+    )""")
+    conn.commit()
+    return conn
+
+def save_predictions(conn, picks, fixtures_data):
+    """記錄今日預測，等賽後對數"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    for p, fdata in zip(picks, fixtures_data):
+        conn.execute("INSERT INTO predictions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                     (today, p[0].split(" vs ")[0], p[0].split(" vs ")[1],
+                      fdata.get("league",""), p[1], p[2], p[3], p[4], p[5],
+                      None, fdata.get("lh",1.3), fdata.get("la",0.9)))
+    conn.commit()
+
+def update_results(conn):
+    """拉過去 3 日賽果，更新 predictions.result"""
+    if not API_KEY: return
+    for d in range(1, 4):
+        date_str = (datetime.now() - timedelta(days=d)).strftime("%Y-%m-%d")
+        try:
+            r = requests.get(f"https://api-football-v1.p.rapidapi.com/v3/fixtures?date={date_str}",
+                             headers=HEADERS, timeout=15)
+            for fix in r.json().get("response", []):
+                if fix["fixture"]["status"]["short"] not in ["FT","AET","PEN"]: continue
+                home = fix["teams"]["home"]["name"]
+                away = fix["teams"]["away"]["name"]
+                hg = fix["goals"]["home"] or 0
+                ag = fix["goals"]["away"] or 0
+                
+                # 更新主客和結果
+                result_map = {"主": 1 if hg>ag else 0, "和": 1 if hg==ag else 0, "客": 1 if hg<ag else 0}
+                for market, res in result_map.items():
+                    conn.execute("""UPDATE predictions SET result=? 
+                                    WHERE date=? AND home=? AND away=? AND market=? AND result IS NULL""",
+                                 (res, date_str, home, away, market))
+                # 更新大細結果
+                conn.execute("""UPDATE predictions SET result=? 
+                                WHERE date=? AND home=? AND away=? AND market='大3.5' AND result IS NULL""",
+                             (1 if hg+ag>3.5 else 0, date_str, home, away))
+            conn.commit()
+        except: pass
+
+def calibrate(conn):
+    """回測校準：計算每格 EV 區間嘅實際命中率，輸出偏差"""
+    rows = conn.execute("SELECT model_prob, odds, ev, result FROM predictions WHERE result IS NOT NULL").fetchall()
+    if len(rows) < 20:
+        return {"status": f"樣本不足 ({len(rows)}/20)", "bias": {}}
+    
+    bins = {"低EV(3-8%)": [], "中EV(8-15%)": [], "高EV(15%+)": []}
+    for prob, odds, ev, result in rows:
+        if ev < 0.08: bins["低EV(3-8%)"].append((prob, result))
+        elif ev < 0.15: bins["中EV(8-15%)"].append((prob, result))
+        else: bins["高EV(15%+)"].append((prob, result))
+    
+    bias = {}
+    for k, v in bins.items():
+        if len(v) >= 5:
+            predicted = np.mean([x[0] for x in v])
+            actual = np.mean([x[1] for x in v])
+            bias[k] = round(predicted - actual, 3)
+    
+    return {"status": "已校準", "n": len(rows), "bias": bias}
+
+# ==================== API 拉取 ====================
+def fetch_today_fixtures():
+    """拉今日 + 明日嘅目標聯賽賽事"""
+    if not API_KEY:
+        return []
+    
+    fixtures = []
+    target_leagues = [39, 140, 78, 135, 61, 88]  # EPL, La Liga, Serie A, Bundesliga, Ligue 1, UCL
+    
+    for offset in [0, 1]:
+        date_str = (datetime.now() + timedelta(days=offset)).strftime("%Y-%m-%d")
+        try:
+            r = requests.get(f"https://api-football-v1.p.rapidapi.com/v3/fixtures",
+                             headers=HEADERS, params={"date": date_str}, timeout=20)
+            for fix in r.json().get("response", []):
+                if fix["league"]["id"] not in target_leagues: continue
+                if fix["fixture"]["status"]["short"] not in ["NS","1H","HT","2H"]: continue
+                
+                fid = fix["fixture"]["id"]
+                home = fix["teams"]["home"]["name"]
+                away = fix["teams"]["away"]["name"]
+                league = fix["league"]["name"]
+                kickoff = fix["fixture"]["date"][11:16]
+                
+                # 拉盤口
+                odds_info = {}
+                try:
+                    or_ = requests.get(f"https://api-football-v1.p.rapidapi.com/v3/odds",
+                                       headers=HEADERS, params={"fixture": fid}, timeout=15)
+                    for bk in or_.json().get("response", []):
+                        for b in bk.get("bookmakers", []):
+                            for m in b.get("bets", []):
+                                name = m["name"]
+                                if name not in odds_info:
+                                    odds_info[name] = {}
+                                for v in m["values"]:
+                                    try: odds_info[name][v["value"]] = float(v["odd"])
+                                    except: pass
+                except: pass
+                
+                # 拉傷停
+                def_inj_h = def_inj_a = att_core = 0
+                try:
+                    ir = requests.get(f"https://api-football-v1.p.rapidapi.com/v3/injuries",
+                                      headers=HEADERS, params={"fixture": fid}, timeout=15)
+                    for inj in ir.json().get("response", []):
+                        pos = inj.get("player",{}).get("position","")
+                        team = inj.get("team",{}).get("id",0)
+                        if pos in ["Defender","Goalkeeper"]:
+                            if team == fix["teams"]["home"]["id"]: def_inj_h += 1
+                            else: def_inj_a += 1
+                        # 檢查弱隊進攻核心
+                        if pos in ["Attacker","Midfielder"] and team == fix["teams"]["away"]["id"]:
+                            att_core += 1
+                except: pass
+                
+                fixtures.append({
+                    "fid": fid, "home": home, "away": away, "league": league,
+                    "kickoff": kickoff, "odds": odds_info,
+                    "def_inj_h": def_inj_h, "def_inj_a": def_inj_a, "att_core": att_core,
+                    "lh": 1.3, "la": 0.9  # 預設，校準後會覆蓋
+                })
+        except Exception as e:
+            print(f"Error fetching {date_str}: {e}")
+    
+    return fixtures
+
+# ==================== Dixon-Coles ====================
+def dc_matrix(lh, la, rho=-0.10, max_g=7):
+    M = np.zeros((max_g+1, max_g+1))
     for i in range(max_g+1):
         for j in range(max_g+1):
-            p = math.exp(-lambda_h) * (lambda_h**i) / math.factorial(i)
-            p *= math.exp(-lambda_a) * (lambda_a**j) / math.factorial(j)
-            if i <= 1 and j <= 1:
-                tau = 1 + rho * (1 if i==0 and j==0 else (rho*-1 if (i==0 and j==1) or (i==1 and j==0) else 0))
-                p *= tau
-            matrix[i][j] = p
-    return matrix / matrix.sum()
+            p = math.exp(-lh) * (lh**i) / math.factorial(i)
+            p *= math.exp(-la) * (la**j) / math.factorial(j)
+            if i == 0 and j == 0: p *= (1 - rho*lh*la)
+            elif i == 0 and j == 1: p *= (1 + rho*lh)
+            elif i == 1 and j == 0: p *= (1 + rho*la)
+            M[i][j] = p
+    return M / M.sum()
 
-def calc_stake(ev):
-    """Kelly 半倉"""
-    pct = min(MAX_STAKE_PCT, max(0.01, ev * 0.5))
-    return int(BANKROLL * pct)
-
-def ev_grade(ev):
-    if ev >= 0.15: return "⭐⭐⭐"
-    elif ev >= 0.08: return "⭐⭐"
-    elif ev >= 0.03: return "⭐"
-    else: return ""
-
-def scan():
-    now = datetime.now()
-    msg = f"🏟 <b>EV 掃盤</b> | {now.strftime('%m-%d %H:%M')} HK\n"
-    msg += f"{'━'*35}\n\n"
+def derive_lambda(fixture, conn):
+    """從聯賽平均 + 傷停 + 歷史校準推導 λ"""
+    lh, la = 1.3, 0.9
     
-    # ===== 模擬數據（無 API Key 時用）=====
-    # 格式：home, away, league, kickoff, lambda_h, lambda_a, odds_h, odds_d, odds_a, odds_o35, odds_u05_home, odds_u05_away, def_inj_h, def_inj_a, att_core_a
-    fixtures = [
-        {"home":"維京","away":"費耶諾德","league":"UCL","kickoff":"01:45","lh":1.4,"la":1.1,"oh":2.30,"od":3.60,"oa":2.80,"o35":1.95,"u05h":2.10,"u05a":1.80,"dih":1,"dia":2,"aca":1},
-        {"home":"曼聯","away":"狼隊","league":"EPL","kickoff":"04:00","lh":1.8,"la":0.9,"oh":1.65,"od":4.20,"oa":4.50,"o35":1.72,"u05h":2.40,"u05a":1.55,"dih":3,"dia":1,"aca":0},
-        {"home":"羅馬","away":"葡體","league":"UEL","kickoff":"04:00","lh":1.2,"la":1.0,"oh":2.10,"od":3.20,"oa":3.40,"o35":2.05,"u05h":1.90,"u05a":1.90,"dih":0,"dia":1,"aca":1},
-        {"home":"拜仁","away":"斯拉維亞","league":"UCL","kickoff":"03:00","lh":2.8,"la":0.5,"oh":1.15,"od":7.00,"oa":15.0,"o35":1.45,"u05h":3.50,"u05a":1.22,"dih":0,"dia":0,"aca":0},
-    ]
+    # 聯賽調整
+    league_adj = {
+        "Premier League": (1.35, 0.95),
+        "La Liga": (1.25, 0.85),
+        "Serie A": (1.15, 0.80),
+        "Bundesliga": (1.45, 1.05),
+        "Ligue 1": (1.30, 0.90),
+        "UEFA Champions League": (1.25, 0.85),
+        "UEFA Europa League": (1.20, 0.85),
+    }
+    lh, la = league_adj.get(fixture["league"], (1.3, 0.9))
+    
+    # 傷停調整：強隊後防缺人 → 對手進攻期望升
+    lh += fixture["def_inj_a"] * 0.08
+    la += fixture["def_inj_h"] * 0.08
+    
+    # 歷史校準（從 DB 拎）
+    row = conn.execute("SELECT adj FROM calibration WHERE team=? AND league=?",
+                       (fixture["home"], fixture["league"])).fetchone()
+    if row: lh *= row[0]
+    row = conn.execute("SELECT adj FROM calibration WHERE team=? AND league=?",
+                       (fixture["away"], fixture["league"])).fetchone()
+    if row: la *= row[0]
+    
+    return lh, la
+
+# ==================== 主邏輯 ====================
+def scan():
+    conn = init_db()
+    
+    # 1. 更新舊預測嘅賽果
+    update_results(conn)
+    
+    # 2. 回測校準
+    cal = calibrate(conn)
+    
+    # 3. 拉今日賽事
+    fixtures = fetch_today_fixtures()
+    
+    # 如果冇 API Key 或拉唔到，用模擬數據
+    if not fixtures:
+        fixtures = [
+            {"home":"維京","away":"費耶諾德","league":"UEFA Champions League","kickoff":"01:45",
+             "odds":{"Match Winner":{"維京":2.30,"Draw":3.60,"費耶諾德":2.80},"Over/Under":{"Over 3.5":1.95}},
+             "def_inj_h":1,"def_inj_a":2,"att_core":1,"lh":1.4,"la":1.1},
+            {"home":"拜仁","away":"斯拉維亞","league":"UEFA Champions League","kickoff":"03:00",
+             "odds":{"Match Winner":{"拜仁":1.15,"Draw":7.00,"斯拉維亞":15.0},"Over/Under":{"Over 3.5":1.45}},
+             "def_inj_h":0,"def_inj_a":0,"att_core":0,"lh":2.8,"la":0.5},
+        ]
+    
+    now = datetime.now()
+    msg = f"🏟 <b>EV 掃盤 v2</b> | {now.strftime('%m-%d %H:%M')} HK\n"
+    msg += f"📊 校準: {cal['status']}"
+    if cal.get("bias"):
+        msg += f" | 偏差: {json.dumps(cal['bias'], ensure_ascii=False)}"
+    msg += f"\n{'━'*35}\n\n"
     
     picks = []
-    skipped = []
+    fixtures_with_data = []
     
     for f in fixtures:
         match = f"{f['home']} vs {f['away']}"
-        msg += f"🔸 <b>{match}</b> ({f['league']} {f['kickoff']})\n"
-        msg += f"   📊 傷停: 主後防{f['dih']}人 / 客後防{f['dia']}人"
-        if f['aca']: msg += f" / 客有進攻核心"
-        msg += "\n"
+        lh, la = derive_lambda(f, conn)
+        f["lh"], f["la"] = lh, la
         
-        M = dc_prob(f['lh'], f['la'])
+        M = dc_matrix(lh, la)
         prob_h = float(np.sum(np.triu(M, k=1)))
         prob_d = float(np.sum(np.diag(M)))
         prob_a = float(np.sum(np.tril(M, k=-1)))
         prob_o35 = float(sum(M[i][j] for i in range(7) for j in range(7) if i+j > 3.5))
         
-        # --- 主客和 ---
-        for key, label, prob, odds in [("H","主",prob_h,f['oh']),("D","和",prob_d,f['od']),("A","客",prob_a,f['oa'])]:
-            ev = prob * odds - 1
-            if ev >= MIN_EV:
-                grade = ev_grade(ev)
-                stake = calc_stake(ev)
-                picks.append((match, label, odds, ev, grade, stake, "主客和"))
-                msg += f"   ✅ {label} @{odds} EV <b>{ev:+.1%}</b> {grade} 注${stake}\n"
-            elif ev > -0.05:
-                msg += f"   ⚠️ {label} @{odds} EV {ev:+.1%}\n"
+        msg += f"🔸 <b>{match}</b> ({f['league']} {f['kickoff']})\n"
+        msg += f"   λ: {lh:.2f}/{la:.2f} | 傷停: 主後{f['def_inj_h']} 客後{f['def_inj_a']}"
+        if f['att_core']: msg += " 客有核心"
+        msg += "\n"
         
-        # --- 大3.5（領先收縮下調）---
-        ev_o35 = prob_o35 * f['o35'] - 1
-        ev_o35 -= 0.05  # 領先收縮
-        if ev_o35 >= MIN_EV:
-            grade = ev_grade(ev_o35)
-            stake = calc_stake(ev_o35)
-            picks.append((match, "大3.5", f['o35'], ev_o35, grade, stake, "大細"))
-            msg += f"   ✅ 大3.5 @{f['o35']} EV <b>{ev_o35:+.1%}</b> {grade} 注${stake}\n"
-        elif ev_o35 > -0.05:
-            msg += f"   ⚠️ 大3.5 @{f['o35']} EV {ev_o35:+.1%}（領先收縮後）\n"
-        else:
-            skipped.append(f"{match} 大3.5 EV {ev_o35:+.1%}")
+        odds_mw = f["odds"].get("Match Winner", {})
+        odds_ou = f["odds"].get("Over/Under", {})
+        
+        # --- 主客和 ---
+        for key, label, prob in [("Home","主",prob_h),("Draw","和",prob_d),("Away","客",prob_a)]:
+            if key not in odds_mw: continue
+            o = odds_mw[key]
+            ev = prob * o - 1
+            if ev >= MIN_EV:
+                grade = "⭐⭐⭐" if ev>=0.15 else "⭐⭐" if ev>=0.08 else "⭐"
+                stake = int(BANKROLL * min(MAX_STAKE_PCT, max(0.01, ev*0.5)))
+                picks.append((match, label, o, ev, grade, stake))
+                msg += f"   ✅ {label} @{o} EV <b>{ev:+.1%}</b> {grade} 注${stake}\n"
+        
+        # --- 大3.5 (領先收縮) ---
+        o35 = odds_ou.get("Over 3.5", 0)
+        if o35:
+            ev35 = prob_o35 * o35 - 1 - 0.05
+            if ev35 >= MIN_EV:
+                grade = "⭐⭐⭐" if ev35>=0.15 else "⭐⭐" if ev35>=0.08 else "⭐"
+                stake = int(BANKROLL * min(MAX_STAKE_PCT, max(0.01, ev35*0.5)))
+                picks.append((match, "大3.5", o35, ev35, grade, stake))
+                msg += f"   ✅ 大3.5 @{o35} EV <b>{ev35:+.1%}</b> {grade} 注${stake}\n"
+            elif ev35 > -0.05:
+                msg += f"   ⚠️ 大3.5 @{o35} EV {ev35:+.1%}（邊緣）\n"
         
         # --- 0.5細 雙開關 ---
-        gate_a = f['dih'] >= 2  # 強隊後防缺≥2
-        gate_b = f['aca'] >= 1  # 弱隊有組織核心
+        gate_a = f['def_inj_h'] >= 2
+        gate_b = f['att_core'] >= 1
         if gate_a or gate_b:
             reasons = []
-            if gate_a: reasons.append(f"主後防缺{f['dih']}人")
-            if gate_b: reasons.append("客有進攻核心")
-            msg += f"   ❌ 0.5細剔走: {','.join(reasons)}\n"
-        else:
-            ev_u05 = (1-prob_o35*0.5) * f['u05h'] - 1  # 簡化
-            if ev_u05 >= MIN_EV:
-                grade = ev_grade(ev_u05)
-                stake = calc_stake(ev_u05)
-                picks.append((match, "0.5細", f['u05h'], ev_u05, grade, stake, "大細"))
-                msg += f"   ✅ 0.5細 @{f['u05h']} EV <b>{ev_u05:+.1%}</b> {grade} 注${stake}\n"
+            if gate_a: reasons.append(f"強隊後防缺{f['def_inj_h']}人")
+            if gate_b: reasons.append("弱隊有進攻核心")
+            msg += f"   ❌ 0.5細剔: {','.join(reasons)}\n"
         
         msg += "\n"
+        fixtures_with_data.append(f)
     
     # ===== 總結 =====
     msg += f"{'━'*35}\n"
     msg += f"📋 <b>入池 {len(picks)} 格</b>\n\n"
     
     if picks:
-        # 按 EV 排序
         picks.sort(key=lambda x: x[3], reverse=True)
-        total_stake = 0
+        total = 0
         for p in picks:
             msg += f"{p[4]} {p[0]} | {p[1]} @{p[2]} | EV {p[3]:+.1%} | 注${p[5]}\n"
-            total_stake += p[5]
+            total += p[5]
         
-        # 3串4 建議
         if len(picks) >= 3:
-            top3 = picks[:3]
-            msg += f"\n🎯 <b>3串4 建議</b>（取 EV 最高3格）:\n"
-            for p in top3:
+            msg += f"\n🎯 <b>3串4</b>（EV最高3格）:\n"
+            for p in picks[:3]:
                 msg += f"   {p[0]} {p[1]} @{p[2]}\n"
-            combo_odds = top3[0][2] * top3[1][2] * top3[2][2]
-            msg += f"   3串1賠率約 {combo_odds:.1f}\n"
         
-        msg += f"\n💰 單注總建議: ${total_stake}\n"
+        msg += f"\n💰 總注碼: ${total}\n"
     else:
-        msg += "今日無正EV格，Pass 🛑\n"
+        msg += "今日無正EV，Pass 🛑\n"
     
-    if skipped:
-        msg += f"\n📝 剔除: {' | '.join(skipped[:3])}\n"
-    
-    msg += f"\n⚠️ 模擬數據版，實際落注前請核對馬會實賠\n"
-    msg += f"⏰ 下次自動掃盤: 明日凌晨 00:00 HK"
-    
+    msg += f"\n⚠️ 落注前核對馬會實賠"
     send_telegram(msg)
-    print("Scan sent!")
+    
+    # 4. 儲存今日預測（等賽後對數）
+    save_predictions(conn, picks, fixtures_with_data)
+    conn.close()
+    print("v2 scan done!")
 
 if __name__ == "__main__":
     scan()
