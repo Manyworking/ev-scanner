@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Pipeline v4.1: 修復 tz-naive vs tz-aware 比較錯誤
+Pipeline v4.2: 修復意甲/法甲日期過濾 + optimizer 改用 SLSQP
 """
 import os, sys, time, subprocess
 import requests, pandas as pd
@@ -24,7 +24,6 @@ MAX_DAYS = 3
 
 def log(m): print(m, flush=True)
 
-# ========== football-data.co.uk 欄位轉換 ==========
 def convert_fd_csv(df):
     col_map = {}
     for c in df.columns:
@@ -47,14 +46,18 @@ def convert_fd_csv(df):
         raise ValueError(f"缺少欄位: {missing}，可用欄位: {list(df.columns)}")
 
     df2 = df2[needed].copy()
+    # 試吓多種日期格式
     df2["date"] = pd.to_datetime(df2["date"], dayfirst=True, errors="coerce")
+    # 如果仲係有唔到嘅，試吓 yy 結尾
+    mask = df2["date"].isna()
+    if mask.any():
+        df2.loc[mask, "date"] = pd.to_datetime(df2.loc[mask, "date"], format="%d/%m/%y", errors="coerce")
     df2 = df2.dropna(subset=["date"])
     df2["home_goals"] = pd.to_numeric(df2["home_goals"], errors="coerce").astype("Int64")
     df2["away_goals"] = pd.to_numeric(df2["away_goals"], errors="coerce").astype("Int64")
     df2 = df2.dropna(subset=["home_goals", "away_goals"])
     return df2
 
-# ========== API 拉取 ==========
 def fetch_scores(sport_key):
     url = f"{BASE}/sports/{sport_key}/scores"
     try:
@@ -91,13 +94,13 @@ def fetch_scores(sport_key):
         log(f"  ❌ 拉取異常: {e}")
         return None
 
-# ========== 載入數據 ==========
 def load_data(league_key, sport_key, fd_file):
     if fd_file and os.path.exists(fd_file):
         try:
             df = pd.read_csv(fd_file, encoding="cp1252")
             df = convert_fd_csv(df)
-            log(f"  📂 讀 {fd_file} ({len(df)} 場)")
+            log(f"  📂 讀 {fd_file} ({len(df)} 場, "
+                f"{df['date'].min().strftime('%Y-%m-%d')} ~ {df['date'].max().strftime('%Y-%m-%d')})")
             return df
         except Exception as e:
             log(f"  ⚠️ {fd_file} 讀取失敗: {e}")
@@ -119,18 +122,16 @@ def load_data(league_key, sport_key, fd_file):
     log(f"  ⚠️ 無數據")
     return None
 
-# ========== 訓練 DC ==========
 def train_dc(league_key, df):
     if df is None or len(df) < 20:
         log(f"  ⚠️ 唔夠 20 場（{len(df) if df is not None else 0} 場），跳過")
         return False
 
-    # 確保 date 係 tz-naive
     if df["date"].dt.tz is not None:
         df["date"] = df["date"].dt.tz_convert(None)
 
-    # 只取最近 18 個月（用 tz-naive cutoff）
-    cutoff = datetime.now() - timedelta(days=540)
+    # 放寬到 730 日（2 季），football-data 嘅 CSV 本身就係近期數據
+    cutoff = datetime.now() - timedelta(days=730)
     df = df[df["date"] >= cutoff]
     if len(df) < 20:
         log(f"  ⚠️ 過濾後只剩 {len(df)} 場，跳過")
@@ -148,7 +149,6 @@ def train_dc(league_key, df):
         log(f"  ❌ 訓練失敗: {e}")
         return False
 
-# ========== 跑掃描 ==========
 def run_scanner():
     log("\n" + "=" * 46)
     log("🔍 開始掃描 EV...")
@@ -160,10 +160,9 @@ def run_scanner():
     if result.stderr:
         print(result.stderr, end="")
 
-# ========== 主 ==========
 def main():
     log("=" * 46)
-    log(f"🚀 Pipeline v4.1 | {datetime.now(HK_TZ).strftime('%Y-%m-%d %H:%M')} HK")
+    log(f"🚀 Pipeline v4.2 | {datetime.now(HK_TZ).strftime('%Y-%m-%d %H:%M')} HK")
 
     if not ODDS_KEY:
         log("❌ 無 ODDS_KEY"); return
