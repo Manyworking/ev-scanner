@@ -1,163 +1,212 @@
-import os, time, json, math, requests
+import os, time, json, requests
+from datetime import datetime, timezone, timedelta
 
-API_KEY = os.getenv("API_FOOTBALL_KEY")
-ODDS_KEY = os.getenv("THE_ODDS_API_KEY")
+# ========== 配置 ==========
+API_FOOTBALL_KEY = os.getenv("API_FOOTBALL_KEY")
+THE_ODDS_API_KEY = os.getenv("THE_ODDS_API_KEY")
 TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TG_CHAT = os.getenv("TELEGRAM_CHAT_ID")
-TOTAL_STAKE = 332
-CACHE_FILE = "sent_cache.json"
 
-# API-Football 免費版僅支援 2022-2024，強制鎖定 2024 跑通流程
-SEASON = 2024 
-LEAGUES = {2: "UEFA Champions League", 40: "Championship"}
+TOTAL_STAKE = 332
+KELLY_FRACTION = 0.25
+EV_THRESHOLD = 5.0
+EV_CAP = 40.0  # EV 超過 40% 當模型異常，唔發
+CACHE_FILE = "sent_cache.json"
+HK_TZ = timezone(timedelta(hours=8))
+
+# ========== 工具 ==========
+def log(m):
+    print(f"[{datetime.now(HK_TZ).strftime('%H:%M:%S')}] {m}", flush=True)
 
 def send_tg(text):
-    if not TG_TOKEN or not TG_CHAT: return
-    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
-    requests.post(url, data={"chat_id": TG_CHAT, "text": text, "parse_mode": "HTML"}).json()
-
-def log(m): print(m, flush=True)
+    if not TG_TOKEN or not TG_CHAT:
+        log("⚠️ TG 未配置"); return
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+            data={"chat_id": TG_CHAT, "text": text, "parse_mode": "HTML"},
+            timeout=10
+        )
+        log(f"📤 TG HTTP {r.status_code}")
+    except Exception as e:
+        log(f"❌ TG 例外: {e}")
 
 def load_cache():
-    try: return json.load(open(CACHE_FILE))
+    try:
+        with open(CACHE_FILE) as f: return json.load(f)
     except: return []
 
-def save_cache(c): 
-    with open(CACHE_FILE, "w") as f: json.dump(c, f)
+def save_cache(c):
+    with open(CACHE_FILE, "w") as f: json.dump(c[-300:], f)
 
 def push_cache():
-    # Actions 需開 Read+Write 權限才能回寫緩存
     try:
         import subprocess
-        subprocess.run(["git", "config", "user.email", "bot@action.local"], check=True)
+        subprocess.run(["git", "config", "user.email", "bot@actions"], check=True)
         subprocess.run(["git", "config", "user.name", "EV Bot"], check=True)
         subprocess.run(["git", "add", CACHE_FILE], check=True)
-        subprocess.run(["git", "commit", "-m", "chore: update cache"], check=True)
+        subprocess.run(["git", "commit", "-m", "chore: update cache"], check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["git", "push"], check=True)
+        log("✅ 緩存回寫")
     except Exception as e:
-        log(f"⚠️ 緩存回寫失敗(確認Actions權限): {e}")
+        log(f"⚠️ 緩存回寫失敗: {e}")
 
-def api_get(endpoint, params):
-    url = f"https://v3.football.api-sports.io/{endpoint}"
-    h = {"x-apisports-key": API_KEY}
-    try:
-        r = requests.get(url, headers=h, params=params, timeout=15)
-        d = r.json()
-        if "errors" in d and d["errors"]:
-            if "plan" in str(d["errors"]): 
-                log(f"  ⚠️ 免費版權限限制跳過: {params.get('league')}")
-                return []
-            log(f"  ❌ API錯誤: {d['errors']}")
-            return []
-        return d.get("response", [])
-    except Exception as e:
-        log(f"  ❌ 請求失敗: {e}")
-        return []
+# ========== 市場錨定 EV 模型 ==========
+def calc_ev_market_anchored(o_h, o_d, o_a, inj_h=0, inj_a=0):
+    """
+    核心改動：用市場隱含概率做基底，只做小幅度調整
+    唔再用固定 38/26/36 硬覆寫
+    """
+    # 1. 去水後嘅市場隱含概率
+    raw_h = 1 / o_h
+    raw_d = 1 / o_d
+    raw_a = 1 / o_a
+    total = raw_h + raw_d + raw_a
+    m_h = raw_h / total
+    m_d = raw_d / total
+    m_a = raw_a / total
 
-def parse_1x2(resp):
-    for b in resp:
-        if b.get("values"):
-            v = {x["value"]: float(x["odd"]) for x in b["values"] if x["value"] in ["1","X","2"]}
-            if "1" in v: return v["1"], v["X"], v["2"]
-    return None, None, None
+    # 2. 小幅度調整（主場 +2%，傷停影響）
+    # 每 5 人傷停 ≈ 勝率 ±1.5%
+    adj_h = m_h * 1.02 + (inj_a - inj_h) * 0.003
+    adj_a = m_a * 0.98 + (inj_h - inj_a) * 0.003
+    adj_d = 1.0 - adj_h - adj_a
+    adj_d = max(0.15, min(0.45, adj_d))
 
-def calc_ev(o_h, o_d, o_a, inj_h, inj_a):
-    # 簡化模型：主場微優 + 傷停微調，實戰建議換 xG
-    p_h, p_d, p_a = 0.42 - inj_h*0.01 + inj_a*0.01, 0.26, 0.32 - inj_a*0.01 + inj_h*0.01
-    s, o, p = max((p_h*o_h-1, "主", p_h), (p_d*o_d-1, "和", p_d), (p_a*o_a-1, "客", p_a))
-    return (s*100, o, o_h if o=="主" else o_d if o=="和" else o_a, p) if s > 0 else None
+    # 重新標準化
+    s = adj_h + adj_d + adj_a
+    p_h, p_d, p_a = adj_h/s, adj_d/s, adj_a/s
+
+    # 3. 計 EV
+    best_ev, best_side, best_odd, best_p = -999, None, 0, 0
+    for side, odd, p in [("主", o_h, p_h), ("和", o_d, p_d), ("客", o_a, p_a)]:
+        if odd <= 1.0: continue
+        ev = (odd * p - 1) * 100
+        if ev > best_ev:
+            best_ev, best_side, best_odd, best_p = ev, side, odd, p
+
+    return best_ev, best_side, best_odd, best_p
 
 def kelly(odd, p):
-    # 1/4 Kelly 保守注碼
     b = odd - 1
-    f = (b*p - (1-p)) / b
-    return max(1, int(TOTAL_STAKE * max(0, f) * 0.25))
+    if b <= 0 or p <= 0: return 0
+    f = (b * p - (1 - p)) / b
+    return max(1, int(TOTAL_STAKE * max(0, min(f, 0.25)) * KELLY_FRACTION))
 
-def scan_api_football(cache):
+# ========== The Odds API 掃描 ==========
+def scan_the_odds(cache):
+    if not THE_ODDS_API_KEY:
+        log("⚠️ The Odds API Key 未設"); return [], []
+
     msgs, new_ids = [], []
-    if not API_KEY: return msgs, new_ids
-    log(f"📅 賽季鎖定 {SEASON} (免費版限制)")
-    for lid, lname in LEAGUES.items():
-        log(f"🔍 聯賽 {lid}")
-        fix = api_get("fixtures", {"league": lid, "season": SEASON, "date": time.strftime("%Y-%m-%d", time.localtime(time.time()+8*3600))})
-        if not fix: continue
-        for f in fix:
-            fid = f["fixture"]["id"]
-            if fid in cache: continue
-            home, away = f["teams"]["home"]["name"], f["teams"]["away"]["name"]
-            ko = f["fixture"]["date"][11:16]
-            od = api_get("odds", {"fixture": fid, "bet": "1X2"})
-            o_h, o_d, o_a = parse_1x2(od)
-            if not o_h: continue
-            inj_h = inj_a = 0 # 簡化，實戰拉 injuries 端點
-            res = calc_ev(o_h, o_d, o_a, inj_h, inj_a)
-            if not res: continue
-            ev, side, odd_sel, p = res
-            stake = kelly(odd_sel, p)
-            msgs.append(f"🎯 <b>正 EV 信號</b>\n🏆 {lname}\n⚽ {home} vs {away}\n🕐 {ko}\n💰 賠率: {o_h}/{o_d}/{o_a}\n📌 建議: <b>{side}</b> @{odd_sel}\n📈 EV: {ev:.1f}%\n💵 注碼: ${stake}\n🚑 傷停: 簡化\n⚠️核對實賠")
-            new_ids.append(fid)
-            time.sleep(2)
+    today_hk = datetime.now(HK_TZ).strftime("%Y-%m-%d")
+    log(f"📅 香港今日: {today_hk}")
+
+    # 只掃目標聯賽（唔掃 soccer 全聯賽，唔掃友誼賽）
+    targets = [
+        ("soccer_uefa_champs_league", "UEFA Champions League"),
+        ("soccer_eng_champ", "EFL Championship"),
+        # 如需加其他：soccer_eng_premier_league, soccer_spain_la_liga 等
+    ]
+
+    for sport_key, league_name in targets:
+        log(f"🔍 {league_name} ({sport_key})")
+        try:
+            r = requests.get(
+                f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds",
+                params={"apiKey": THE_ODDS_API_KEY, "regions": "eu,uk", "markets": "h2h"},
+                timeout=15
+            )
+            if r.status_code != 200:
+                log(f"  ❌ HTTP {r.status_code}: {r.text[:150]}"); continue
+
+            events = r.json()
+            for ev in events:
+                eid = f"to_{sport_key}_{ev['id']}"
+                if eid in cache: continue
+
+                # 時區轉換：commence_time 係 UTC，轉香港時間
+                commence_utc = datetime.fromisoformat(ev["commence_time"].replace("Z", "+00:00"))
+                commence_hk = commence_utc.astimezone(HK_TZ)
+                ko_hk = commence_hk.strftime("%H:%M")
+                date_hk = commence_hk.strftime("%Y-%m-%d")
+
+                # 只取香港今日嘅波
+                if date_hk != today_hk: continue
+
+                home = ev["home_team"]
+                away = ev["away_team"]
+
+                # 解析賠率（取第一間莊口）
+                o_h = o_d = o_a = None
+                for bm in ev.get("bookmakers", []):
+                    for mkt in bm.get("markets", []):
+                        if mkt["key"] == "h2h":
+                            for out in mkt["outcomes"]:
+                                if out["name"] == home: o_h = float(out["price"])
+                                elif out["name"] == away: o_a = float(out["price"])
+                                elif out["name"] == "Draw": o_d = float(out["price"])
+                    if o_h and o_d and o_a: break
+                if not (o_h and o_d and o_a): continue
+
+                # EV（無傷停數據，傳 0）
+                res = calc_ev_market_anchored(o_h, o_d, o_a, 0, 0)
+                if not res: continue
+                ev, side, odd_sel, p = res
+
+                # EV 門檻 + 上限
+                if ev < EV_THRESHOLD: continue
+                if ev > EV_CAP:
+                    log(f"  ⚠️ {home} vs {away}: EV {ev:.1f}% 超上限 {EV_CAP}%，跳過")
+                    continue
+
+                stake = kelly(odd_sel, p)
+                msgs.append(
+                    f"🎯 <b>正 EV 信號</b>\n"
+                    f"🏆 {league_name}\n"
+                    f"⚽ {home} vs {away}\n"
+                    f"🕐 {ko_hk} (HK)\n"
+                    f"💰 賠率: {o_h} / {o_d} / {o_a}\n"
+                    f"📌 建議: <b>{side}</b> @ {odd_sel}\n"
+                    f"📈 EV: {ev:.1f}%\n"
+                    f"💵 注碼: ${stake} (資金${TOTAL_STAKE})\n"
+                    f"⚠️ 落注前核對馬會實賠"
+                )
+                new_ids.append(eid)
+                log(f"  ✅ {home} vs {away} → {side} EV {ev:.1f}% 注${stake}")
+
+            time.sleep(2)  # 避開 Odds API 限流
+        except Exception as e:
+            log(f"  ❌ {sport_key} 錯誤: {e}")
+
     return msgs, new_ids
 
-def scan_the_odds_api(cache):
-    msgs, new_ids = [], []
-    if not ODDS_KEY: return msgs, new_ids
-    log("🔄 The Odds API (備用今日真實)")
-    regions = "uk,eu"
-    markets = "h2h"
-    url = f"https://api.the-odds-api.com/v4/sports/soccer/odds?apiKey={ODDS_KEY}&regions={regions}&markets={markets}"
-    try:
-        r = requests.get(url, timeout=15)
-        data = r.json()
-        if not isinstance(data, list): return msgs, new_ids
-        today = time.strftime("%Y-%m-%d", time.localtime(time.time()+8*3600))
-        for ev in data:
-            eid = ev["id"]
-            if eid in cache: continue
-            if today not in ev.get("commence_time", ""): continue
-            home, away = ev["home_team"], ev["away_team"]
-            ko = ev["commence_time"][11:16]
-            for b in ev.get("bookmakers", []):
-                if b["key"] in ["bet365", "pinnacle"]:
-                    o = {o["name"]: float(o["price"]) for o in b["markets"][0]["outcomes"] if o["name"] in [home, away, "Draw"]}
-                    if home in o and away in o and "Draw" in o:
-                        o_h, o_d, o_a = o[home], o["Draw"], o[away]
-                        res = calc_ev(o_h, o_d, o_a, 0, 0)
-                        if res:
-                            ev_v, side, odd_sel, p = res
-                            stake = kelly(odd_sel, p)
-                            msgs.append(f"🎯 <b>正 EV 信號(備用)</b>\n⚽ {home} vs {away}\n🕐 {ko}\n💰 {o_h}/{o_d}/{o_a}\n📌 <b>{side}</b> @{odd_sel}\n📈 EV: {ev_v:.1f}%\n💵 注碼: ${stake}\n⚠️無傷停/核對實賠")
-                            new_ids.append(eid)
-                        break
-            time.sleep(1)
-    except Exception as e:
-        log(f"❌ Odds API: {e}")
-    return msgs, new_ids
-
+# ========== 主程式 ==========
 def main():
-    log("="*40)
-    log(f"🚀 啟動 | {time.strftime('%Y-%m-%d %H:%M', time.localtime(time.time()+8*3600))} HK")
+    log("=" * 46)
+    log(f"🚀 Scanner 啟動 | {datetime.now(HK_TZ).strftime('%Y-%m-%d %H:%M')} HK")
+    log(f"🤖 TG: Token={'OK' if len(TG_TOKEN or '') > 10 else 'MISSING'} Chat={'OK' if TG_CHAT else 'MISSING'}")
+
     cache = load_cache()
-    log(f"📦 緩存: {len(cache)}")
-    msgs, new_ids = [], []
-    m1, i1 = scan_api_football(cache)
-    msgs.extend(m1); new_ids.extend(i1)
-    m2, i2 = scan_the_odds_api(cache)
-    msgs.extend(m2); new_ids.extend(i2)
-    
+    log(f"📦 緩存已發: {len(cache)} 場")
+
+    msgs, new_ids = scan_the_odds(cache)
+
     if msgs:
-        head = f"⭐ <b>今日 EV ({len(msgs)})</b>\n📅 {time.strftime('%Y-%m-%d')}\n\n"
+        head = f"⭐ <b>今日 EV 信號 ({len(msgs)} 場)</b>\n📅 {datetime.now(HK_TZ).strftime('%Y-%m-%d')} HK\n\n"
         full = head + "\n\n---\n\n".join(msgs)
         if len(full) > 3500:
-            for m in msgs: send_tg(m); time.sleep(1)
+            for m in msgs:
+                send_tg(m)
+                time.sleep(1)
         else:
             send_tg(full)
         cache.extend(new_ids)
         save_cache(cache)
         push_cache()
-        log(f"✅ 發 {len(msgs)} 場")
+        log(f"✅ 已發 {len(msgs)} 場")
     else:
-        log("ℹ️ 無信號收工")
+        log("ℹ️ 今日無正 EV 信號（正常，唔係故障）")
 
 if __name__ == "__main__":
     main()
