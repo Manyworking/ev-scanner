@@ -2,8 +2,8 @@ name: EV Scanner
 
 on:
   schedule:
-    - cron: '0 0,12 * * *' # 每日 UTC 0:00 同 12:00（香港時間 08:00 / 20:00）
-  workflow_dispatch: # 支援手動 Run workflow
+    - cron: '0 0,12 * * *' # UTC 0:00/12:00 = HK 08:00/20:00
+  workflow_dispatch:
 
 jobs:
   scan:
@@ -11,11 +11,12 @@ jobs:
     env:
       API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
       THE_ODDS_API_KEY: ${{ secrets.THE_ODDS_API_KEY }}
-      # 方案2：唔改 Secret 名，直接映射你原有嘅 TELEGRAM_TOKEN 俾腳本讀取
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_TOKEN }} # 映射你原有 Secret
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }} # 緩存回寫需要
 
       - name: Set up Python
         uses: actions/setup-python@v5
