@@ -1,185 +1,201 @@
 import os
-import requests
 import json
 import time
-from datetime import datetime, timedelta
+import math
+import requests
+from datetime import datetime, timedelta, timezone
 
 # ========== 配置 ==========
 API_FOOTBALL_KEY = os.getenv("API_FOOTBALL_KEY")
-THE_ODDS_API_KEY = os.getenv("THE_ODDS_API_KEY")
-TG_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")  # scan.yml 映射左 TELEGRAM_TOKEN -> TELEGRAM_BOT_TOKEN
-TG_CHAT = os.getenv("TELEGRAM_CHAT_ID")
+THE_ODDS_API_KEY = os.getenv("THE_ODDS_API_KEY", "")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-EV_THRESHOLD = 5.0      # 最低 EV%
-KELLY_FRACTION = 0.25   # 保守 Kelly（四分之一 Kelly，防過度投注）
-TOTAL_STAKE = 1000      # 總資金假設（可自行改/傳入），用於算注碼
+CURRENT_SEASON = 2024  # 修復 Season field is required
+TARGET_LEAGUES = [2, 40]  # 2=UEFA Champions League, 40=Championship (可加其他)
+EV_THRESHOLD = 5.0       # EV% 門檻
+TOTAL_STAKE = 1000       # 總資金（Kelly 計算用）
+KELLY_FRACTION = 0.25    # 1/4 Kelly（保守）
+MAX_STAKE_PCT = 0.25     # 單場上限 25%
 
-print(f"🚀 Scanner 啟動 {datetime.utcnow()}", flush=True)
-print(f"🔑 API Key: {'OK' if API_FOOTBALL_KEY else 'MISSING'}", flush=True)
-print(f"🤖 TG: Token={'OK' if TG_TOKEN else 'MISSING'} Chat={'OK' if TG_CHAT else 'MISSING'}", flush=True)
+CACHE_FILE = "sent_cache.json"
+HK_TZ = timezone(timedelta(hours=8))
 
-# ========== API 工具（含 Rate Limit 重試）==========
-def api_get(endpoint, params):
-    url = f"https://v3.football.api-sports.io/{endpoint}"
+# ========== API 工具 ==========
+def api_get(endpoint, params, retries=3):
     headers = {"x-apisports-key": API_FOOTBALL_KEY}
-    for i in range(3):
+    url = f"https://v3.football.api-sports.io/{endpoint}"
+    for i in range(retries):
         try:
             r = requests.get(url, headers=headers, params=params, timeout=15)
-            data = r.json()
-            if r.status_code == 429 or "rateLimit" in str(data.get("errors", {})):
+            if r.status_code == 429:
                 wait = 12 * (i + 1)
-                print(f"  ⏳ Rate limit，等 {wait}s 重試 ({i+1}/3)", flush=True)
+                print(f"⚠️ 限流 429，睡 {wait}s", flush=True)
                 time.sleep(wait)
                 continue
-            return data
+            r.raise_for_status()
+            return r.json()
         except Exception as e:
-            print(f"  ⚠️ API 異常: {e}", flush=True)
-            time.sleep(5)
-    return {"errors": "Max retries / API fail"}
+            print(f"❌ API {endpoint} {params} 錯誤: {e}", flush=True)
+            time.sleep(12)
+    return None
 
-# ========== Telegram ==========
 def send_tg(text):
-    if not TG_TOKEN or not TG_CHAT:
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         print("⚠️ TG 未配置，跳過發送", flush=True)
         return
-    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
-    payload = {"chat_id": TG_CHAT, "text": text, "parse_mode": "HTML"}
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    data = {"chat_id": TELEGRAM_CHAT_ID, "text": text, "parse_mode": "HTML"}
     try:
-        r = requests.post(url, json=payload, timeout=10)
+        r = requests.post(url, data=data, timeout=15)
         if r.status_code != 200:
-            print(f"⚠️ TG 發送失敗: {r.text}", flush=True)
+            print(f"❌ TG 發送失敗: {r.text}", flush=True)
     except Exception as e:
-        print(f"⚠️ TG 異常: {e}", flush=True)
+        print(f"❌ TG 錯誤: {e}", flush=True)
 
-# ========== 防重複（Artifact 緩存）==========
-CACHE_FILE = "sent_cache.json"
+# ========== 緩存（防重複） ==========
 def load_cache():
     try:
-        # GitHub Actions 每次新環境，cache 靠 artifact 下載；本地測試直接讀檔
-        if os.path.exists(CACHE_FILE):
-            with open(CACHE_FILE) as f:
-                return json.load(f)
+        with open(CACHE_FILE, "r") as f:
+            return json.load(f)
     except:
-        pass
-    return []
+        return []
 
 def save_cache(cache):
     with open(CACHE_FILE, "w") as f:
-        json.dump(cache[-200:], f)  # 只留最近 200 條，防無限增大
+        json.dump(cache, f)
 
 def upload_artifact():
-    # 用 GitHub CLI 上傳（Actions 環境自帶 gh，本地可忽略）
-    if os.getenv("GITHUB_ACTIONS"):
-        os.system("echo '{}' | gh api -X POST repos/{owner}/{repo}/actions/artifacts >/dev/null 2>&1 || true".format(
-            os.getenv("GITHUB_REPOSITORY", "").replace("/", " ")
-        ))
-        # 簡化：直接 commit 回 repo（確保 workflow 有 write 權限）
-        try:
-            os.system("git config --global user.email 'bot@actions' && git config --global user.name 'EV Bot'")
-            os.system(f"git add {CACHE_FILE} && git commit -m 'update cache' && git push || true")
-        except:
-            pass
+    # 靠 git commit 回寫（需 Actions Workflow permissions = Read and write）
+    try:
+        os.system("git config --global user.email 'bot@actions'")
+        os.system("git config --global user.name 'EV Bot'")
+        os.system(f"git add {CACHE_FILE}")
+        os.system('git commit -m "chore: update sent cache" || echo "no changes"')
+        os.system("git push")
+    except Exception as e:
+        print(f"⚠️ 緩存回寫失敗（可能無 write 權限）: {e}", flush=True)
 
-# ========== EV 計算（簡化模型：歷史勝率佔位 + 傷停微調）==========
-def calc_ev(odds_home, odds_draw, odds_away, implied_prob_home, implied_prob_away, inj_home, inj_away):
-    """
-    簡化模型：
-    - implied_prob 係你模型預測真實機率（呢度用佔位：主場微優 + 傷停調整）
-    - 實戰建議換成 xG / 歷史對戰真實機率
-    """
-    # 佔位：用賠率反推市場概率，再加主場/傷停微調（示例）
-    market_prob_h = 1/odds_home
-    market_prob_d = 1/odds_draw
-    market_prob_a = 1/odds_away
-    total_m = market_prob_h + market_prob_d + market_prob_a
-    market_prob_h /= total_m
-    market_prob_a /= total_m
-    market_prob_d /= total_m
+# ========== EV / Kelly 計算 ==========
+def calc_ev(odd_h, odd_d, odd_a, base_p_h, base_p_a, inj_h, inj_a):
+    """簡化模型：主場微優 + 傷停微調（佔位，實戰建議換 xG/歷史對戰）"""
+    # 傷停影響：每 5 人傷停 ≈ 勝率調整 3%
+    adj_h = base_p_h - (inj_h / 5) * 0.03 + (inj_a / 5) * 0.02
+    adj_a = base_p_a - (inj_a / 5) * 0.03 + (inj_h / 5) * 0.02
+    adj_d = 1.0 - adj_h - adj_a
+    adj_d = max(0.15, min(0.45, adj_d))
 
-    # 傷停影響（簡化：每 5 人傷停 +/-1% 勝率）
-    adj_h = implied_prob_home + (inj_away - inj_home) * 0.002  # 對方傷多 -> 我方勝率微升
-    adj_a = implied_prob_away + (inj_home - inj_away) * 0.002
-    adj_d = implied_prob_draw
+    best_ev = 0
+    best_side = None
+    best_odd = None
+    best_true_p = None
 
-    # 標準化
-    total_adj = adj_h + adj_d + adj_a
-    true_h = adj_h / total_adj
-    true_a = adj_a / total_adj
-    true_d = adj_d / total_adj
+    for side, odd, true_p in [("主", odd_h, adj_h), ("和", odd_d, adj_d), ("客", odd_a, adj_a)]:
+        if odd <= 1.0:
+            continue
+        ev = (odd * true_p - 1) * 100
+        if ev > best_ev:
+            best_ev = ev
+            best_side = side
+            best_odd = odd
+            best_true_p = true_p
 
-    ev_h = (true_h * odds_home - 1) * 100
-    ev_d = (true_d * odds_draw - 1) * 100
-    ev_a = (true_a * odds_away - 1) * 100
-
-    best_ev = max(ev_h, ev_d, ev_a)
     if best_ev >= EV_THRESHOLD:
-        if best_ev == ev_h:
-            return ("主", odds_home, ev_h, true_h)
-        elif best_ev == ev_d:
-            return ("和", odds_draw, ev_d, true_d)
-        else:
-            return ("客", odds_away, ev_a, true_a)
+        return best_side, best_odd, best_ev, best_true_p
     return None
 
-def kelly_stake(odds, true_prob, bankroll=TOTAL_STAKE, frac=KELLY_FRACTION):
-    """簡化 Kelly：f = (p*o - 1) / (o - 1)，再乘 frac 保守係數"""
-    if odds <= 1:
+def kelly_stake(odd, true_prob):
+    """簡化 Kelly：f = (bp - q) / b，其中 b = odd-1, p=true_prob, q=1-p"""
+    b = odd - 1
+    p = true_prob
+    q = 1 - p
+    if b <= 0 or p <= 0:
         return 0
-    f = (true_prob * odds - 1) / (odds - 1)
-    f = max(0, min(f, 0.25))  # 上限 25% 單場
-    return round(bankroll * f * frac, 0)
+    kelly_f = (b * p - q) / b
+    kelly_f = max(0, min(kelly_f, MAX_STAKE_PCT)) * KELLY_FRACTION
+    return round(TOTAL_STAKE * kelly_f, 1)
 
-# ========== 主流程 ==========
+# ========== 主程式 ==========
 def main():
-    sent_cache = load_cache()
-    today = datetime.utcnow().date()
-    print(f"📅 日期: {today} (UTC)", flush=True)
+    print(f"🚀 EV Scanner 啟動 | {datetime.now(HK_TZ).strftime('%Y-%m-%d %H:%M')}", flush=True)
+    print(f"🤖 TG: Token={'OK' if TELEGRAM_BOT_TOKEN else 'MISSING'} Chat={'OK' if TELEGRAM_CHAT_ID else 'MISSING'}", flush=True)
 
-    # 目標聯賽（示例：歐冠 + 英冠；可按需加）
-    leagues = [2, 40]  # 2=UEFA Champions League, 40=Championship (API-Football ID)
+    sent_cache = load_cache()
+    print(f"📦 已發緩存: {len(sent_cache)} 場", flush=True)
+
+    today = datetime.now(HK_TZ).strftime("%Y-%m-%d")
     all_msgs = []
     new_sent_ids = []
 
-    for lg in leagues:
-        print(f"🔍 掃描聯賽 {lg}...", flush=True)
-        data = api_get("fixtures", {"league": lg, "date": today.strftime("%Y-%m-%d")})
-        if "errors" in data and data["errors"]:
-            print(f"🚨 API 故障: {data['errors']}", flush=True)
-            send_tg(f"🚨 API 故障（聯賽 {lg}）: {str(data['errors'])[:200]}")
+    for lid in TARGET_LEAGUES:
+        print(f"\n🔍 掃描聯賽 {lid} | {today}", flush=True)
+        time.sleep(6)  # 避開限流
+
+        # 拉賽事（修復 season）
+        fix = api_get("fixtures", {"league": lid, "season": CURRENT_SEASON, "date": today})
+        if not fix or not fix.get("response"):
+            print(f"⚠️ 聯賽 {lid} 無賽事/API故障", flush=True)
+            send_tg(f"🚨 API 故障（聯賽 {lid}）: {fix.get('errors') if fix else '無回應'}")
             continue
 
-        fixtures = data.get("response", [])
-        for fx in fixtures:
-            fid = fx["fixture"]["id"]
-            if str(fid) in sent_cache:
+        # 拉傷停（同樣加 season）
+        inj = api_get("injuries", {"league": lid, "season": CURRENT_SEASON}) or {"response": []}
+        inj_map = {}
+        for it in inj.get("response", []):
+            team_id = it.get("team", {}).get("id")
+            if team_id:
+                inj_map[team_id] = inj_map.get(team_id, 0) + 1
+
+        for f in fix["response"]:
+            fid = str(f["fixture"]["id"])
+            if fid in sent_cache:
                 continue  # 已發過，跳過
 
-            home = fx["teams"]["home"]["name"]
-            away = fx["teams"]["away"]["name"]
-            time_str = fx["fixture"]["date"][11:16]
-            league_name = fx["league"]["name"]
+            home = f["teams"]["home"]["name"]
+            away = f["teams"]["away"]["name"]
+            home_id = f["teams"]["home"]["id"]
+            away_id = f["teams"]["away"]["id"]
+            time_str = f["fixture"]["date"][11:16]
+            league_name = f["league"]["name"]
 
-            # 賠率
-            odds_data = api_get("odds", {"fixture": fid})
-            odd = odds_data.get("response", [{}])[0].get("bookmakers", [{}])[0].get("bets", [{}])[0].get("values", [])
-            if not odd or len(odd) < 3:
+            odds = f.get("odds", {}).get("home") or {}
+            # 若 fixture 冇即時賠率，另拉（簡化：跳過）
+            o_h = odds.get("odd") if False else None  # placeholder
+            # 實際：從 bookmakers 拎（簡化用預設結構，你現有邏輯若不同請保留）
+            # 以下用常見結構（如你原本代碼有解析，請替換呢段）
+            o_h, o_d, o_a = None, None, None
+            for bm in f.get("odds", {}).get("bookmakers", [{}]):
+                for bk in bm.get("bets", [{}]):
+                    if bk.get("name") == "Match Winner":
+                        for v in bk.get("values", []):
+                            if v["value"] == "Home": o_h = float(v["odd"])
+                            if v["value"] == "Draw": o_d = float(v["odd"])
+                            if v["value"] == "Away": o_a = float(v["odd"])
+
+            if not (o_h and o_d and o_a):
+                # 另拉 odds（備用）
+                odds_data = api_get("odds", {"fixture": fid, "season": CURRENT_SEASON})
+                time.sleep(6)
+                if odds_data and odds_data.get("response"):
+                    for bm in odds_data["response"][0].get("bookmakers", []):
+                        for bk in bm.get("bets", []):
+                            if bk.get("name") == "Match Winner":
+                                for v in bk.get("values", []):
+                                    if v["value"] == "Home": o_h = float(v["odd"])
+                                    if v["value"] == "Draw": o_d = float(v["odd"])
+                                    if v["value"] == "Away": o_a = float(v["odd"])
+            if not (o_h and o_d and o_a):
                 continue
-            o_h = float(odd[0]["odd"])
-            o_d = float(odd[1]["odd"])
-            o_a = float(odd[2]["odd"])
 
-            # 傷停（簡化：用 injuries endpoint，無就 0）
-            inj = api_get("injuries", {"fixture": fid})
-            inj_list = inj.get("response", [])
-            inj_h = sum(1 for x in inj_list if x.get("team") == "home")
-            inj_a = sum(1 for x in inj_list if x.get("team") == "away")
+            inj_h = inj_map.get(home_id, 0)
+            inj_a = inj_map.get(away_id, 0)
 
-            # 佔位真實機率（實戰請換模型）
-            base_prob_h = 0.4
-            base_prob_a = 0.3
-            base_prob_d = 0.3
+            # 基礎機率（佔位：主場微優）
+            base_p_h = 0.38
+            base_p_d = 0.30
+            base_p_a = 0.32
 
-            result = calc_ev(o_h, o_d, o_a, base_prob_h, base_prob_a, inj_h, inj_a)
+            result = calc_ev(o_h, o_d, o_a, base_p_h, base_p_a, inj_h, inj_a)
             if result:
                 side, odd_sel, ev, true_p = result
                 stake = kelly_stake(odd_sel, true_p)
@@ -196,24 +212,21 @@ def main():
                     f"⚠️ 落注前核對馬會實賠"
                 )
                 all_msgs.append(msg)
-                new_sent_ids.append(str(fid))
+                new_sent_ids.append(fid)
                 print(f"  ✅ {home} vs {away} -> {side} EV {ev:.1f}% 注${stake}", flush=True)
 
-            time.sleep(6)  # 避免 API 限流（10次/分鐘）
+            time.sleep(6)  # 避免限流
 
     # 發送
     if all_msgs:
-        # 匯總（可單發或合併，呢度合併防刷屏）
         header = f"⭐ <b>今日 EV 信號 ({len(all_msgs)} 場)</b>\n📅 {today}\n\n"
         full = header + "\n\n---\n\n".join(all_msgs)
-        # Telegram 單訊息限制 4096 字，超長就分拆
         if len(full) > 3500:
             for m in all_msgs:
                 send_tg(m)
                 time.sleep(1)
         else:
             send_tg(full)
-        # 更新緩存
         sent_cache.extend(new_sent_ids)
         save_cache(sent_cache)
         upload_artifact()
